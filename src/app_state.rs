@@ -261,6 +261,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for AppState {
                     qhandle,
                     (),
                 );
+                pool.destroy();
                 state.surface.buffer = Some(buffer);
             }
 
