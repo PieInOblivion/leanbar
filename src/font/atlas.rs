@@ -5,23 +5,15 @@ use std::process::Command;
 use std::time::UNIX_EPOCH;
 use std::{env, fs};
 
+use crate::config::{BUFFER_HEIGHT, BUFFER_WIDTH};
 use crate::error::LeanbarError;
 
 pub const ATLAS_MAGIC: &[u8; 5] = b"LBAT2"; // leanbar atlas v3
 pub const GLYPH_COUNT: usize = 19;
 
+#[derive(Clone, Copy)]
 pub enum GlyphId {
-    _0,
-    _1,
-    _2,
-    _3,
-    _4,
-    _5,
-    _6,
-    _7,
-    _8,
-    _9,
-    Am,
+    Am = 10,
     Pm,
     Slash,
     Colon,
@@ -40,15 +32,14 @@ pub struct GlyphMetrics {
 }
 
 pub struct FontAtlas {
-    pub buffer: Box<[u8]>,
+    pub buffer: Vec<u8>,
     pub glyphs: [GlyphMetrics; GLYPH_COUNT],
-    pub digit_widths: [usize; 10],
     pub date_slot_max_width: usize,
     pub clock_slot_max_width: usize,
 }
 
 impl FontAtlas {
-    pub fn load_or_build(font_path: &str, size: f32) -> Result<Self, LeanbarError> {
+    pub fn load_or_build(font_path: &str, size: u32) -> Result<Self, LeanbarError> {
         let atlas_path = atlas_cache_path(font_path, size)?;
 
         if let Ok(cache) = Self::load_from_atlas(font_path, size, &atlas_path) {
@@ -66,7 +57,7 @@ impl FontAtlas {
         let status = Command::new(exe)
             .arg("--build-font-atlas")
             .arg(font_path)
-            .arg(format!("{size:.2}"))
+            .arg(size.to_string())
             .arg(&atlas_path)
             .status()?;
 
@@ -81,7 +72,7 @@ impl FontAtlas {
 
     fn load_from_atlas(
         expected_path: &str,
-        expected_size: f32,
+        expected_size: u32,
         atlas_path: &Path,
     ) -> Result<Self, LeanbarError> {
         let bytes = fs::read(atlas_path)?;
@@ -102,13 +93,12 @@ impl FontAtlas {
             return Err(LeanbarError::Atlas("mtime mismatch".into()));
         }
 
-        if u32::from_le_bytes(take_array(&mut cursor)?) != expected_size.to_bits() {
+        if u32::from_le_bytes(take_array(&mut cursor)?) != expected_size {
             return Err(LeanbarError::Atlas("size mismatch".into()));
         }
 
         let date_slot_max_width = take_usize(&mut cursor)?;
         let clock_slot_max_width = take_usize(&mut cursor)?;
-
         let payload_size = take_usize(&mut cursor)?;
 
         let mut glyphs = [GlyphMetrics::default(); GLYPH_COUNT];
@@ -120,14 +110,11 @@ impl FontAtlas {
             };
         }
 
-        let buffer = take(&mut cursor, payload_size)?.into();
-
-        let digit_widths: [usize; 10] = std::array::from_fn(|i| glyphs[i].width);
+        let buffer = take(&mut cursor, payload_size)?.to_vec();
 
         Ok(FontAtlas {
             buffer,
             glyphs,
-            digit_widths,
             date_slot_max_width,
             clock_slot_max_width,
         })
@@ -156,25 +143,22 @@ impl FontAtlas {
         (digits, len)
     }
 
-    /// Measure pixel width of formatted digits using the precalculated lookup array.
+    /// Measure pixel width of formatted digits.
     pub fn measure_formatted_digits(&self, digits: &[u8], len: usize, spacing: usize) -> usize {
         if len == 0 {
             return 0;
         }
         let mut width = len.saturating_sub(1) * spacing;
         for &d in &digits[..len] {
-            width += self.digit_widths[d as usize];
+            width += self.glyphs[d as usize].width;
         }
         width
     }
 
-    /// Blit a single glyph directly into a raw RGBA/ARGB u32 pixel slice.
-    #[allow(clippy::too_many_arguments)]
+    /// Blit a single glyph directly into an ARGB8888 pixel buffer.
     pub fn draw_glyph(
         &self,
-        pixels: &mut [u32],
-        stride: usize,
-        height: usize,
+        pixels: &mut [[u8; 4]],
         x: usize,
         y: usize,
         glyph: &GlyphMetrics,
@@ -184,12 +168,12 @@ impl FontAtlas {
         let gw = glyph.width;
         let gh = glyph.height;
 
-        if mask.is_empty() || x >= stride || y >= height {
+        if mask.is_empty() || x >= BUFFER_WIDTH || y >= BUFFER_HEIGHT {
             return;
         }
 
-        let max_gy = gh.min(height - y);
-        let max_gx = gw.min(stride - x);
+        let max_gy = gh.min(BUFFER_HEIGHT - y);
+        let max_gx = gw.min(BUFFER_WIDTH - x);
 
         let color_a = (color >> 24) & 0xFF;
         let color_r = (color >> 16) & 0xFF;
@@ -197,7 +181,7 @@ impl FontAtlas {
         let color_b = color & 0xFF;
 
         for gy in 0..max_gy {
-            let row_start = (y + gy) * stride + x;
+            let row_start = (y + gy) * BUFFER_WIDTH + x;
             let mask_start = gy * gw;
 
             let pixel_row = &mut pixels[row_start..row_start + max_gx];
@@ -205,22 +189,35 @@ impl FontAtlas {
 
             for (px_out, &alpha_u8) in pixel_row.iter_mut().zip(mask_row) {
                 let a1 = alpha_u8 as u32 + 1;
-                let r = (color_r * a1) >> 8;
-                let g = (color_g * a1) >> 8;
-                let b = (color_b * a1) >> 8;
-                let a = (color_a * a1) >> 8;
-                *px_out = (a << 24) | (r << 16) | (g << 8) | b;
+                *px_out = [
+                    ((color_b * a1) >> 8) as u8,
+                    ((color_g * a1) >> 8) as u8,
+                    ((color_r * a1) >> 8) as u8,
+                    ((color_a * a1) >> 8) as u8,
+                ];
             }
         }
     }
 
-    /// Utility to draw a pre-formatted digit array directly using digit indices.
-    #[allow(clippy::too_many_arguments)]
+    /// Blit a vertically centered glyph and advance `x` by its width plus `gap`.
+    pub fn draw_centered_glyph(
+        &self,
+        pixels: &mut [[u8; 4]],
+        x: &mut usize,
+        id: GlyphId,
+        color: u32,
+        gap: usize,
+    ) {
+        let g = self.get_metrics(id);
+        let y = (BUFFER_HEIGHT.saturating_sub(g.height)) / 2;
+        self.draw_glyph(pixels, *x, y, g, color);
+        *x += g.width + gap;
+    }
+
+    /// Draw a pre-formatted digit array vertically centered and advance `x`.
     pub fn draw_formatted_digits(
         &self,
-        pixels: &mut [u32],
-        stride: usize,
-        height: usize,
+        pixels: &mut [[u8; 4]],
         x: &mut usize,
         digits: &[u8],
         len: usize,
@@ -228,20 +225,19 @@ impl FontAtlas {
         spacing: usize,
     ) {
         for i in (0..len).rev() {
-            let digit = digits[i] as usize;
-            let g = &self.glyphs[digit];
-            let y = (height.saturating_sub(g.height)) / 2;
-            self.draw_glyph(pixels, stride, height, *x, y, g, color);
+            let g = &self.glyphs[digits[i] as usize];
+            let y = (BUFFER_HEIGHT.saturating_sub(g.height)) / 2;
+            self.draw_glyph(pixels, *x, y, g, color);
             *x += g.width + if i > 0 { spacing } else { 0 };
         }
     }
 }
 
-fn atlas_cache_path(font_path: &str, size: f32) -> Result<PathBuf, LeanbarError> {
+fn atlas_cache_path(font_path: &str, size: u32) -> Result<PathBuf, LeanbarError> {
     let cache_root = env::var("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|_| env::var("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .map_err(|_| LeanbarError::NoHome)?;
+        .map_err(|_| LeanbarError::MissingEnv("XDG_CACHE_HOME or HOME"))?;
 
     let mut hasher = DefaultHasher::new();
     font_path.hash(&mut hasher);
@@ -249,12 +245,9 @@ fn atlas_cache_path(font_path: &str, size: f32) -> Result<PathBuf, LeanbarError>
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("font");
-    Ok(cache_root.join("leanbar").join(format!(
-        "font_atlas_{}_{}_{:02}.bin",
-        name,
-        hasher.finish(),
-        (size * 10.0).round() as u32
-    )))
+    Ok(cache_root
+        .join("leanbar")
+        .join(format!("font_atlas_{}_{}_{}.bin", name, hasher.finish(), size)))
 }
 
 pub fn font_mtime(path: &str) -> Result<(u64, u32), LeanbarError> {
@@ -265,7 +258,7 @@ pub fn font_mtime(path: &str) -> Result<(u64, u32), LeanbarError> {
     Ok((dur.as_secs(), dur.subsec_nanos()))
 }
 
-pub fn take<'a>(cursor: &mut &'a [u8], n: usize) -> Result<&'a [u8], LeanbarError> {
+fn take<'a>(cursor: &mut &'a [u8], n: usize) -> Result<&'a [u8], LeanbarError> {
     if cursor.len() < n {
         return Err(LeanbarError::Atlas("unexpected end of file".into()));
     }
@@ -274,7 +267,7 @@ pub fn take<'a>(cursor: &mut &'a [u8], n: usize) -> Result<&'a [u8], LeanbarErro
     Ok(head)
 }
 
-pub fn take_array<const N: usize>(cursor: &mut &[u8]) -> Result<[u8; N], LeanbarError> {
+fn take_array<const N: usize>(cursor: &mut &[u8]) -> Result<[u8; N], LeanbarError> {
     if cursor.len() < N {
         return Err(LeanbarError::Atlas("unexpected end of file".into()));
     }
@@ -283,6 +276,6 @@ pub fn take_array<const N: usize>(cursor: &mut &[u8]) -> Result<[u8; N], Leanbar
     Ok(head.try_into().unwrap())
 }
 
-pub fn take_usize(cursor: &mut &[u8]) -> Result<usize, LeanbarError> {
+fn take_usize(cursor: &mut &[u8]) -> Result<usize, LeanbarError> {
     Ok(usize::from_le_bytes(take_array(cursor)?))
 }

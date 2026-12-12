@@ -11,17 +11,17 @@ use crate::font::atlas::{ATLAS_MAGIC, GlyphMetrics, font_mtime};
 struct RasterizedGlyph {
     width: usize,
     height: usize,
-    coverage: Box<[u8]>,
+    coverage: Vec<u8>,
 }
 
 pub fn run_builder_mode(args: &mut impl Iterator<Item = String>) -> Result<(), LeanbarError> {
     let font_path = args
         .next()
         .ok_or_else(|| LeanbarError::Atlas("missing font path".into()))?;
-    let size_str = args
+    let size: u32 = args
         .next()
-        .ok_or_else(|| LeanbarError::Atlas("missing size".into()))?;
-    let size: f32 = size_str.parse()?;
+        .ok_or_else(|| LeanbarError::Atlas("missing size".into()))?
+        .parse()?;
     let atlas_path = args
         .next()
         .ok_or_else(|| LeanbarError::Atlas("missing atlas path".into()))?;
@@ -31,21 +31,22 @@ pub fn run_builder_mode(args: &mut impl Iterator<Item = String>) -> Result<(), L
     Ok(())
 }
 
-fn from_font(font_path: &str, size: f32) -> Result<FontAtlas, LeanbarError> {
+fn from_font(font_path: &str, size: u32) -> Result<FontAtlas, LeanbarError> {
     let font = Font::from_bytes(fs::read(font_path)?, FontSettings::default())
         .map_err(|e| LeanbarError::Atlas(e.into()))?;
+    let size_px = size as f32;
 
     let raw_numbers: [RasterizedGlyph; 10] =
-        std::array::from_fn(|i| rasterize_char(&font, (b'0' + i as u8) as char, size));
-    let raw_am = rasterize_string(&font, "AM", size);
-    let raw_pm = rasterize_string(&font, "PM", size);
-    let raw_slash = rasterize_char(&font, '/', size);
-    let raw_colon = rasterize_char(&font, ':', size);
-    let raw_space = rasterize_char(&font, ' ', size);
-    let raw_percent = rasterize_char(&font, '%', size);
-    let raw_plus = rasterize_char(&font, '+', size);
-    let raw_minus = rasterize_char(&font, '-', size);
-    let raw_full = rasterize_string(&font, "Full", size);
+        std::array::from_fn(|i| rasterize_char(&font, (b'0' + i as u8) as char, size_px));
+    let raw_am = rasterize_string(&font, "AM", size_px);
+    let raw_pm = rasterize_string(&font, "PM", size_px);
+    let raw_slash = rasterize_char(&font, '/', size_px);
+    let raw_colon = rasterize_char(&font, ':', size_px);
+    let raw_space = rasterize_char(&font, ' ', size_px);
+    let raw_percent = rasterize_char(&font, '%', size_px);
+    let raw_plus = rasterize_char(&font, '+', size_px);
+    let raw_minus = rasterize_char(&font, '-', size_px);
+    let raw_full = rasterize_string(&font, "Full", size_px);
 
     let raw_glyphs = [
         &raw_numbers[0],
@@ -81,8 +82,7 @@ fn from_font(font_path: &str, size: f32) -> Result<FontAtlas, LeanbarError> {
         }
     });
 
-    let digit_widths: [usize; 10] = std::array::from_fn(|i| glyphs[i].width);
-    let max_digit_width = digit_widths.iter().copied().max().unwrap_or(0);
+    let max_digit_width = glyphs[..10].iter().map(|g| g.width).max().unwrap_or(0);
     let max_ampm_width = glyphs[10].width.max(glyphs[11].width);
 
     let slash_width = glyphs[12].width;
@@ -94,9 +94,8 @@ fn from_font(font_path: &str, size: f32) -> Result<FontAtlas, LeanbarError> {
         (max_digit_width * 4) + colon_width + space_width + max_ampm_width + 10;
 
     Ok(FontAtlas {
-        buffer: buffer_vec.into_boxed_slice(),
+        buffer: buffer_vec,
         glyphs,
-        digit_widths,
         date_slot_max_width,
         clock_slot_max_width,
     })
@@ -105,7 +104,7 @@ fn from_font(font_path: &str, size: f32) -> Result<FontAtlas, LeanbarError> {
 fn write_atlas(
     cache: &FontAtlas,
     font_path: &str,
-    size: f32,
+    size: u32,
     target_path: &Path,
 ) -> Result<(), LeanbarError> {
     if let Some(parent) = target_path.parent() {
@@ -120,7 +119,7 @@ fn write_atlas(
     let (secs, nanos) = font_mtime(font_path)?;
     writer.write_all(&secs.to_le_bytes())?;
     writer.write_all(&nanos.to_le_bytes())?;
-    writer.write_all(&size.to_bits().to_le_bytes())?;
+    writer.write_all(&size.to_le_bytes())?;
 
     writer.write_all(&cache.date_slot_max_width.to_le_bytes())?;
     writer.write_all(&cache.clock_slot_max_width.to_le_bytes())?;
@@ -143,7 +142,7 @@ fn rasterize_char(font: &Font, c: char, size: f32) -> RasterizedGlyph {
     RasterizedGlyph {
         width: metrics.width,
         height: metrics.height,
-        coverage: coverage.into_boxed_slice(),
+        coverage,
     }
 }
 
@@ -174,7 +173,7 @@ fn rasterize_string(font: &Font, s: &str, size: f32) -> RasterizedGlyph {
 
     let total_width = (max_x - min_x) as usize;
     let total_height = (max_y - min_y) as usize;
-    let mut final_coverage = vec![0u8; total_width * total_height].into_boxed_slice();
+    let mut final_coverage = vec![0u8; total_width * total_height];
 
     for (pos_x, metrics, coverage) in glyphs {
         if coverage.is_empty() || metrics.width == 0 {
